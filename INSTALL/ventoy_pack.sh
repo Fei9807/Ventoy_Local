@@ -1,72 +1,10 @@
 #!/bin/sh
 
-if [ "$VENTOY_CERT_PASS" = "YES" ]; then
-    read -s -p "Enter cert key passphrase: " KEY_PASS
-    echo
-
-    if openssl pkey -in "$VENTOY_CERT_KEY" -passin pass:"$KEY_PASS" -out /dev/null > /dev/null 2>&1; then
-        echo "Password check OK"
-    else
-        echo "Incorrect password"
-        exit 1
-    fi
-fi
-
-sign_efi() {
-    efi=$1
-
-    if [ ! -f "$efi" ]; then
-        printf "### %-64s  non-exist\n" "$efi"
-        return
-    fi
-
-    if [ -z "$VENTOY_CERT_KEY" -o -z "$VENTOY_CERT_PEM" ]; then
-        printf "### %-64s  NO-CA\n" "$efi"
-        return
-    fi
-
-    if echo $efi | grep -q '\.xz$'; then
-        xzcat $efi > ${efi}.unxz
-        mv ${efi}.unxz ${efi}
-    fi
-
-    rm -f "${efi}.signed"
-    if [ "$VENTOY_CERT_PASS" = "YES" ]; then
-        expect -f ./sign_with_pass.exp "$KEY_PASS" "$VENTOY_CERT_KEY" "$VENTOY_CERT_PEM" "${efi}" "${efi}.signed" >/dev/null 2>&1
-    else
-        sbsign --key "$VENTOY_CERT_KEY" --cert "$VENTOY_CERT_PEM" --output "${efi}.signed" "${efi}" >/dev/null 2>&1
-    fi
-
-    if [ -f "${efi}.signed" ]; then
-        if echo $efi | grep -q '\.xz$'; then
-            xz --check=crc32 "${efi}.signed"
-            mv "${efi}.signed.xz" "$efi"
-            rm -f "${efi}.signed"
-        else
-            mv "${efi}.signed" "$efi"
-        fi
-    else
-        printf "### %-64s  failed\n" "$efi"
-        exit 1
-    fi
-
-    printf "### %-64s  success\n" "$efi"
-}
-
 if [ "$1" = "CI" ]; then
     OPT='-dR'
 else
     OPT='-a'
 fi
-
-# in case we forgot to build grub
-for i in i386-pc i386-efi arm64-efi mips64el-efi x86_64-efi; do
-    if [ ! -f ./grub/$i/fs.lst ]; then
-        echo "./grub/$i/fs.lst not exist, please build grub first."
-        exit 1
-    fi
-done
-
 
 dos2unix -q ./tool/ventoy_lib.sh
 dos2unix -q ./tool/VentoyWorker.sh
@@ -84,21 +22,31 @@ if ! [ -d $GRUB_DIR ]; then
 fi
 
 
-cd ../BUSYBOX/chmod
-sh build.sh
-cd -
-
-
-
 cd ../IMG
-sh mkloopex.sh
 sh mkcpio.sh
+sh mkloopex.sh
 cd -
-
 
 cd ../Unix
 sh pack_unix.sh
 cd -
+
+LOOP=$(losetup -f)
+mknod -m 666  $LOOP b 7 0
+
+rm -f img.bin
+dd if=/dev/zero of=img.bin bs=1M count=256 status=none
+
+losetup -P $LOOP img.bin 
+
+while ! grep -q 524288 /sys/block/${LOOP#/dev/}/size 2>/dev/null; do
+    echo "wait $LOOP ..."
+    sleep 1
+done
+
+format_ventoy_disk_mbr 0 $LOOP fdisk
+
+$GRUB_DIR/sbin/grub-bios-setup  --skip-fs-probe  --directory="./grub/i386-pc"  $LOOP
 
 curver=$(get_ventoy_version_from_cfg ./grub/grub.cfg)
 
@@ -106,6 +54,8 @@ tmpmnt=./ventoy-${curver}-mnt
 
 rm -rf $tmpmnt
 mkdir -p $tmpmnt
+
+mount ${LOOP}p2  $tmpmnt 
 
 mkdir -p $tmpmnt/grub
 
@@ -160,48 +110,18 @@ mkdir -p $tmpmnt/tool
 dd status=none bs=1024 count=16  if=./tool/i386/vtoycli    of=$tmpmnt/tool/mount.exfat-fuse_i386
 dd status=none bs=1024 count=16  if=./tool/x86_64/vtoycli  of=$tmpmnt/tool/mount.exfat-fuse_x86_64
 dd status=none bs=1024 count=16  if=./tool/aarch64/vtoycli of=$tmpmnt/tool/mount.exfat-fuse_aarch64
-cp -a ./tool/create_ventoy_iso_part_dm.sh  $tmpmnt/tool/
 
-sign_efi $tmpmnt/EFI/BOOT/fbia32.efi
-sign_efi $tmpmnt/EFI/BOOT/fbaa64.efi
-sign_efi $tmpmnt/EFI/BOOT/grubx64_real.efi
-sign_efi $tmpmnt/EFI/BOOT/grubia32_real.efi
-sign_efi $tmpmnt/ventoy/iso9660_x64.efi
-sign_efi $tmpmnt/ventoy/iso9660_ia32.efi
-sign_efi $tmpmnt/ventoy/iso9660_aa64.efi
-sign_efi $tmpmnt/ventoy/udf_x64.efi
-sign_efi $tmpmnt/ventoy/udf_ia32.efi
-sign_efi $tmpmnt/ventoy/udf_aa64.efi
-sign_efi $tmpmnt/ventoy/ventoy_x64.efi
-sign_efi $tmpmnt/ventoy/ventoy_ia32.efi
-sign_efi $tmpmnt/ventoy/ventoy_aa64.efi
-sign_efi $tmpmnt/ventoy/vtoyutil_x64.efi
-sign_efi $tmpmnt/ventoy/vtoyutil_ia32.efi
-sign_efi $tmpmnt/ventoy/vtoyutil_aa64.efi
-sign_efi $tmpmnt/ventoy/wimboot.i386.efi.xz
-sign_efi $tmpmnt/ventoy/wimboot.x86_64.xz
 
-grub_sha256=$(sha256sum $tmpmnt/EFI/BOOT/grubx64_real.efi | awk '{print $1}')
-magic_cnt=$(hexdump -C $tmpmnt/EFI/BOOT/fbx64.efi | grep '26 26 26 26 26 26 26 26' | wc -l)
-if [ $magic_cnt -ne 1 ]; then
-    echo "hash magic duplicate"
-    exit 1
-fi
-magic_off_hex=$(hexdump -C $tmpmnt/EFI/BOOT/fbx64.efi | grep '26 26 26 26 26 26 26 26' | awk '{print $1}')
-magic_off=$(printf '%u' "0x${magic_off_hex}")
-echo_cmd=$(echo $grub_sha256 | sed 's/\(..\)/\\x\1/g')
-
-echo Ventoy Grub hash $grub_sha256
-echo -en "$echo_cmd" | dd bs=1 count=32 of=$tmpmnt/EFI/BOOT/fbx64.efi seek=$magic_off conv=notrunc status=none
-
-sign_efi $tmpmnt/EFI/BOOT/fbx64.efi
-
+# rm -f $tmpmnt/grub/i386-pc/*.img
+mkdir -p $tmpmnt/install
+dd if=$LOOP of=$tmpmnt/install/boot.img bs=1 count=512  status=none
+dd if=$LOOP of=$tmpmnt/install/core.img bs=512 count=2047 skip=1 status=none
 cd $tmpmnt/../
 tar -czvf ventoy-${curver}.tar.gz $tmpmnt
-rm -rf $tmpmnt
+umount $tmpmnt && rm -rf $tmpmnt
+losetup -d $LOOP && rm -f img.bin
 
 
 
 rm -f log.txt
 rm -f sha256.txt
-sha256sum "ventoy-${curver}.tar.gz" > sha256.txt
